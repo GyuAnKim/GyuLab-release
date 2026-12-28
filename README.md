@@ -1,5 +1,7 @@
 # GyuLab
 
+[English](README.en.md)
+
 GyuLab은 개인 Ubuntu 서버에서 프로젝트, 데이터베이스와 배포 작업을 관리하기 위한 플랫폼이다. Ubuntu 24.04에 설치하려면 GitHub Releases에서 설치 패키지와 `SHA256SUMS`를 내려받아 설치 가이드를 따른다.
 
 ## 주요 문서

@@ -28,6 +28,7 @@ EXACT_FILES = (
     "CHANGELOG.md",
     "LICENSE",
     "README.md",
+    "README.en.md",
     "SECURITY.md",
     "install.sh",
     "management-api/requirements.txt",
