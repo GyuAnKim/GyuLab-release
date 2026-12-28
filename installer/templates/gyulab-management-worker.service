@@ -1,0 +1,21 @@
+[Unit]
+Description=GyuLab restricted Core Engine worker
+After=docker.service network.target
+Requires=docker.service
+
+[Service]
+User=root
+Group=gyulab-management
+WorkingDirectory=/opt/gyulab-management
+RuntimeDirectory=gyulab-management
+RuntimeDirectoryMode=0750
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=/usr/bin/python3 -m app.worker
+Restart=on-failure
+RestartSec=3
+UMask=0077
+LimitNOFILE=8192
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target

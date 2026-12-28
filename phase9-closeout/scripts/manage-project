@@ -1,0 +1,172 @@
+#!/bin/bash
+set -euo pipefail
+umask 027
+
+PROJECT_ROOT="/srv/projects"
+ACTION="${1:-}"
+PROJECT_NAME="${2:-}"
+
+if [[ "$EUID" -ne 0 ]]; then
+    echo "Run this command with sudo"
+    exit 1
+fi
+
+usage() {
+    echo "GyuLab Project Manager"
+    echo ""
+    echo "Usage:"
+    echo "  gyulab-manage list"
+    echo "  gyulab-manage info <project>"
+    echo "  gyulab-manage status <project>"
+    echo "  gyulab-manage start <project>"
+    echo "  gyulab-manage stop <project>"
+    echo "  gyulab-manage restart <project>"
+    echo "  gyulab-manage logs <project>"
+}
+
+validate_project() {
+    if [[ ! "$PROJECT_NAME" =~ ^[a-z][a-z0-9-]{1,39}$ ]]; then
+        echo "Invalid project name"
+        exit 1
+    fi
+
+    case "$PROJECT_NAME" in
+        admin|api|main|portfolio|postgres|mysql|mongodb)
+            echo "Reserved system project"
+            exit 1
+            ;;
+    esac
+
+    PROJECT_DIR="$PROJECT_ROOT/$PROJECT_NAME"
+
+    if [[ ! -d "$PROJECT_DIR" || -L "$PROJECT_DIR" ]]; then
+        echo "Project not found"
+        exit 1
+    fi
+
+    if [[ ! -f "$PROJECT_DIR/compose.yaml" ]]; then
+        echo "Compose file not found"
+        exit 1
+    fi
+
+    if [[ -L "$PROJECT_DIR/compose.yaml" || -L "$PROJECT_DIR/.env" ]]; then
+        echo "Unsafe project configuration"
+        exit 1
+    fi
+}
+
+compose() {
+    (
+        cd "$PROJECT_DIR"
+        docker compose \
+            -p "gyulab-$PROJECT_NAME" \
+            -f compose.yaml "$@"
+    )
+}
+
+case "$ACTION" in
+    start|stop|restart)
+        exec 9>/run/lock/gyulab-provision.lock
+        flock -n 9 || { echo "Another management task is running"; exit 1; }
+        ;;
+esac
+
+case "$ACTION" in
+
+    list)
+        printf "%-22s %-12s %-10s\n" \
+            "PROJECT" "STATUS" "PORT"
+
+        echo "----------------------------------------------"
+
+        for dir in "$PROJECT_ROOT"/*; do
+            [[ -d "$dir" && ! -L "$dir" ]] || continue
+            [[ -f "$dir/compose.yaml" ]] || continue
+
+            name=$(basename "$dir")
+
+            case "$name" in
+                admin|api|main|portfolio)
+                    continue
+                    ;;
+            esac
+
+            port="unknown"
+
+            if [[ -f "$dir/.env" && ! -L "$dir/.env" ]]; then
+                port=$(sed -n 's/^APP_PORT=//p' "$dir/.env" | head -n 1)
+            fi
+
+            running=$(docker ps -q \
+                --filter "label=com.docker.compose.project=gyulab-$name")
+
+            existing=$(docker ps -aq \
+                --filter "label=com.docker.compose.project=gyulab-$name")
+
+            if [[ -n "$running" ]]; then
+                status="Running"
+            elif [[ -n "$existing" ]]; then
+                status="Stopped"
+            else
+                status="Not deployed"
+            fi
+
+            printf "%-22s %-12s %-10s\n" \
+                "$name" "$status" "${port:-unknown}"
+        done
+        ;;
+
+    info)
+        validate_project
+
+        echo "=============================="
+        echo "GyuLab Project Information"
+        echo "=============================="
+        echo "Name: $PROJECT_NAME"
+        echo "Directory: $PROJECT_DIR"
+        INTERNAL_DOMAIN=$(python3 /srv/scripts/gyulab_settings.py internal-domain)
+        echo "Expected URL: https://$PROJECT_NAME.$INTERNAL_DOMAIN"
+
+        if [[ -f "$PROJECT_DIR/.env" ]]; then
+            grep '^APP_PORT=' "$PROJECT_DIR/.env" || true
+        fi
+
+        echo ""
+        compose ps -a
+        ;;
+
+    status)
+        validate_project
+        compose ps -a
+        ;;
+
+    start)
+        validate_project
+        python3 /srv/scripts/database_network.py ready "$PROJECT_NAME"
+        compose up -d --no-build app
+        compose ps
+        ;;
+
+    stop)
+        validate_project
+        compose stop
+        ;;
+
+    restart)
+        validate_project
+        python3 /srv/scripts/database_network.py ready "$PROJECT_NAME"
+        compose restart
+        compose ps
+        ;;
+
+    logs)
+        validate_project
+        compose logs --tail=100 -f
+        ;;
+
+    *)
+        usage
+        exit 1
+        ;;
+
+esac

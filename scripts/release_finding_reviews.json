@@ -1,0 +1,63 @@
+{
+  "schemaVersion": 1,
+  "reviews": [
+    {
+      "file": "management-api/app/project_transfer.py",
+      "sha256": "641ee94e786eb5575f55a2e865d87dc3a23978e79200780fb9ebdfaf03a353cc",
+      "findings": [
+        {"line": 451, "rule": "possible-literal-secret", "reason": "Runtime container environment variable reference"},
+        {"line": 461, "rule": "possible-literal-secret", "reason": "Runtime container environment variable reference"}
+      ]
+    },
+    {
+      "file": "management-api/tests/test_external_deploy.py",
+      "sha256": "edad53830d9499a0ae2d0b8e6c1a46134dc852b50c30306e975d2e37f1a23d48",
+      "findings": [
+        {"line": 37, "rule": "private-key-block", "reason": "Short synthetic test marker; not key material"}
+      ]
+    },
+    {
+      "file": "management-api/tests/test_showcase.py",
+      "sha256": "54a0a502901ffec713279cbe351faf394cf13c1ed52431c4b8d63bb7fabb33e5",
+      "findings": [
+        {"line": 206, "rule": "url-credentials", "reason": "Negative validation test for URL credentials"}
+      ]
+    },
+    {
+      "file": "frontend/src/features/servers/external-servers-section.tsx",
+      "sha256": "15c64d20948aeb28de882b15bf9d67af63da2a57b84fec2e75028f7a51565553",
+      "findings": [
+        {"line": 321, "rule": "private-key-block", "reason": "Empty SSH key input placeholder"}
+      ]
+    },
+    {
+      "file": "frontend/src/test/site-config.test.ts",
+      "sha256": "e4987301ef60de6fda88b3cb67af1c5039081e7a510c903b68cd182d88df9826",
+      "findings": [
+        {"line": 37, "rule": "url-credentials", "reason": "Negative validation test for URL credentials"}
+      ]
+    },
+    {
+      "file": "phase9-closeout/scripts/database_backup.py",
+      "sha256": "ee9a7e3a99838eeabb9ff7cd62535cc07eecb3f5eef1f49af88d45550f7356af",
+      "findings": [{"line": 93, "rule": "possible-literal-secret", "reason": "Shell reference to runtime MongoDB password environment variable"}]
+    },
+    {
+      "file": "phase9-closeout/scripts/database_restore.py",
+      "sha256": "08d2be4c646cc759dcf6a5c27f539cfa24efe8cb75b8ec1e84cfb8173ab546a3",
+      "findings": [{"line": 157, "rule": "possible-literal-secret", "reason": "Shell reference to runtime MongoDB password environment variable"}]
+    },
+    {
+      "file": "phase9-closeout/scripts/database_safety.py",
+      "sha256": "be5188e16f2ef97511738e11acac1f0c8439e16ac83a2a22fd4d80c50164a1dc",
+      "findings": [{"line": 258, "rule": "possible-literal-secret", "reason": "Shell reference to runtime restore password environment variable"}]
+    },
+    {
+      "file": "installer/tests/test_render_config.py",
+      "sha256": "65c9f028aed2c9d8c264e34114077867dbbc4f457479f6ab572180a2b48e93d4",
+      "findings": [
+        {"line": 142, "rule": "url-credentials", "reason": "Negative validation test for URL credentials"}
+      ]
+    }
+  ]
+}

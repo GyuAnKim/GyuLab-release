@@ -1,0 +1,20 @@
+server {
+    listen 443 ssl;
+    server_name ~^db-[0-9]+-(postgres|mysql|mongodb)\.{{DOMAIN_RE}}$;
+    include snippets/gyulab-ssl.conf;
+    server_tokens off;
+    access_log off;
+
+    location / {
+        proxy_pass http://127.0.0.1:8001;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_hide_header Cache-Control;
+        add_header Cache-Control "no-store, private" always;
+        client_max_body_size 8m;
+        proxy_read_timeout 55s;
+    }
+}

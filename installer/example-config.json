@@ -1,0 +1,11 @@
+{
+  "adminHost": "admin.lab.internal",
+  "internalDomain": "lab.internal",
+  "consoleDomain": "lab.internal",
+  "serverId": "student-lab",
+  "serverName": "Student Lab",
+  "developerHost": "",
+  "showcaseHost": "",
+  "homeLabel": "",
+  "homeUrl": ""
+}

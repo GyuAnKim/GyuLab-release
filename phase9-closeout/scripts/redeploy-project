@@ -1,0 +1,350 @@
+#!/bin/bash
+set -euo pipefail
+umask 077
+
+# ==============================
+# GyuLab Redeployment Engine
+# ==============================
+
+PROJECT_NAME="${1:-}"
+
+PROJECT_DIR="/srv/projects/$PROJECT_NAME"
+BACKUP_ROOT="/var/lib/gyulab/backups"
+DOMAIN="$PROJECT_NAME.$(python3 /srv/scripts/gyulab_settings.py internal-domain)"
+
+REGISTRY="/usr/local/bin/gyulab-registry"
+DB_PATH="/var/lib/gyulab/registry.db"
+CA_CERT="/etc/gyulab/pki/ca/rootCA.crt"
+
+COMPOSE_PROJECT="gyulab-$PROJECT_NAME"
+
+SWITCH_STARTED=0
+BUILD_STARTED=0
+
+# Require root
+if [[ "$EUID" -ne 0 ]]; then
+    echo "Run with sudo"
+    exit 1
+fi
+
+# Validate arguments
+if [[ "$#" -ne 1 ]]; then
+    echo "Usage: gyulab-redeploy <project>"
+    exit 1
+fi
+
+if [[ ! "$PROJECT_NAME" =~ ^[a-z][a-z0-9-]{1,39}$ ]]; then
+    echo "Invalid project name"
+    exit 1
+fi
+
+# Protect system projects
+case "$PROJECT_NAME" in
+    admin|api|main|portfolio|postgres|mysql|mongodb|\
+    ns|server|db|monitor|storage|staging|test|ai|default)
+        echo "Protected project"
+        exit 1
+        ;;
+esac
+
+# Shared provisioning lock
+exec 9>/run/lock/gyulab-provision.lock
+
+flock -n 9 || {
+    echo "Another provisioning task is running"
+    exit 1
+}
+
+# Registry validation
+PROJECT_INFO=$("$REGISTRY" info "$PROJECT_NAME")
+
+APP_PORT=$(sqlite3 "$DB_PATH" \
+    "SELECT port FROM projects WHERE name='$PROJECT_NAME';")
+
+REGISTERED_PATH=$(sqlite3 "$DB_PATH" \
+    "SELECT path FROM projects WHERE name='$PROJECT_NAME';")
+
+DEPLOYMENT_STATUS=$(sqlite3 "$DB_PATH" \
+    "SELECT deployment_status FROM projects WHERE name='$PROJECT_NAME';")
+
+if [[ "$REGISTERED_PATH" != "$PROJECT_DIR" ]]; then
+    echo "Registry path mismatch"
+    exit 1
+fi
+
+if [[ "$DEPLOYMENT_STATUS" != "deployed" ]]; then
+    echo "Project is not deployed"
+    exit 1
+fi
+
+python3 /srv/scripts/database_network.py ready "$PROJECT_NAME"
+
+if [[ ! "$APP_PORT" =~ ^[0-9]{4}$ ]]; then
+    echo "Invalid registry port"
+    exit 1
+fi
+
+if (( APP_PORT < 8100 || APP_PORT > 8999 )); then
+    echo "Invalid registry port range"
+    exit 1
+fi
+
+# Validate project files
+test -d "$PROJECT_DIR"
+
+for path in \
+    "$PROJECT_DIR" \
+    "$PROJECT_DIR/compose.yaml" \
+    "$PROJECT_DIR/Dockerfile" \
+    "$PROJECT_DIR/.env"; do
+
+    if [[ ! -e "$path" || -L "$path" ]]; then
+        echo "Missing or unsafe path: $path"
+        exit 1
+    fi
+
+    if [[ "$(stat -c '%u' "$path")" != "0" ]]; then
+        echo "Path must be owned by root: $path"
+        exit 1
+    fi
+
+    if [[ -n "$(find "$path" -maxdepth 0 -perm /022 -print)" ]]; then
+        echo "Unsafe write permissions: $path"
+        exit 1
+    fi
+done
+
+test -f "$PROJECT_DIR/compose.yaml"
+test -f "$PROJECT_DIR/Dockerfile"
+test -f "$PROJECT_DIR/.env"
+
+# Reject untrusted project contents
+UNSAFE=$(find "$PROJECT_DIR" \
+    \( -type l -o ! -user root -o -perm /022 \) \
+    -print -quit)
+
+if [[ -n "$UNSAFE" ]]; then
+    echo "Unsafe project content: $UNSAFE"
+    exit 1
+fi
+
+# Validate backup directory
+test -d "$BACKUP_ROOT"
+test ! -L "$BACKUP_ROOT"
+
+if [[ "$(stat -c '%u:%a' "$BACKUP_ROOT")" != "0:700" ]]; then
+    echo "Unsafe backup directory"
+    exit 1
+fi
+
+cd "$PROJECT_DIR"
+
+COMPOSE=(
+    docker compose
+    --project-directory "$PROJECT_DIR"
+    -f "$PROJECT_DIR/compose.yaml"
+    -p "$COMPOSE_PROJECT"
+)
+
+# Only support the current single-app template
+SERVICES=$("${COMPOSE[@]}" config --services)
+
+if [[ "$SERVICES" != "app" ]]; then
+    echo "Only single-app projects are supported"
+    exit 1
+fi
+
+# Validate running container
+CONTAINER_ID=$("${COMPOSE[@]}" ps -q app)
+
+if [[ -z "$CONTAINER_ID" ]]; then
+    echo "No running app container"
+    exit 1
+fi
+
+if [[ "$(docker inspect -f '{{.State.Running}}' "$CONTAINER_ID")" != "true" ]]; then
+    echo "Application is not running"
+    exit 1
+fi
+
+OLD_IMAGE_ID=$(docker inspect \
+    -f '{{.Image}}' "$CONTAINER_ID")
+
+IMAGE_NAME=$(docker inspect \
+    -f '{{.Config.Image}}' "$CONTAINER_ID")
+
+# Health check function
+health_check() {
+    local url="$1"
+    shift
+
+    for attempt in {1..20}; do
+        echo "Health check attempt: $attempt"
+
+        if curl -fsS --max-time 5 "$@" "$url"; then
+            echo
+            return 0
+        fi
+
+        sleep 2
+    done
+
+    return 1
+}
+
+check_application() {
+    health_check \
+        "http://127.0.0.1:$APP_PORT/health" &&
+    health_check \
+        "https://$DOMAIN/health" \
+        --cacert "$CA_CERT" \
+        --resolve "$DOMAIN:443:127.0.0.1"
+}
+
+# Ensure current deployment is healthy
+echo "[PRECHECK] Checking current deployment"
+
+check_application
+
+echo
+echo "Project: $PROJECT_NAME"
+echo "Port: $APP_PORT"
+echo "Image: $OLD_IMAGE_ID"
+echo "Domain: $DOMAIN"
+echo
+
+read -r -p "Type '$PROJECT_NAME' to redeploy: " CONFIRM
+
+if [[ "$CONFIRM" != "$PROJECT_NAME" ]]; then
+    echo "Redeployment cancelled"
+    exit 0
+fi
+
+# Backup location
+BACKUP_DIR=$(mktemp -d \
+    "$BACKUP_ROOT/${PROJECT_NAME}-redeploy-$(date +%Y%m%d-%H%M%S)-XXXXXX")
+
+ROLLBACK_IMAGE="gyulab-rollback/$PROJECT_NAME:$(basename "$BACKUP_DIR")"
+
+# Rollback handler
+rollback() {
+    local status=$?
+
+    if [[ "$status" -eq 0 ]]; then
+        return
+    fi
+
+    trap - EXIT
+    set +e
+
+    echo
+    echo "[ERROR] Redeployment failed"
+
+    if [[ "$BUILD_STARTED" -eq 1 ]]; then
+
+        echo "[ROLLBACK] Restoring previous image tag"
+
+        if docker image tag "$OLD_IMAGE_ID" "$IMAGE_NAME"; then
+
+            if [[ "$SWITCH_STARTED" -eq 1 ]]; then
+
+                if "${COMPOSE[@]}" up -d \
+                    --no-build --force-recreate app &&
+                    check_application; then
+
+                    echo "[ROLLBACK] Previous image restored"
+
+                    "$REGISTRY" set-status \
+                        "$PROJECT_NAME" deployed
+
+                else
+                    echo "[ERROR] Rollback failed"
+
+                    "$REGISTRY" set-status \
+                        "$PROJECT_NAME" failed
+                fi
+            fi
+
+        else
+            echo "[ERROR] Could not restore image tag"
+
+            "$REGISTRY" set-status \
+                "$PROJECT_NAME" failed
+        fi
+    fi
+
+    echo "Backup: $BACKUP_DIR"
+    exit "$status"
+}
+
+trap rollback EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+# Step 1: Backup current files
+echo "[1/6] Backing up project files"
+
+printf '%s\n' "$PROJECT_INFO" \
+    > "$BACKUP_DIR/registry.json"
+
+printf '%s\n' "$OLD_IMAGE_ID" \
+    > "$BACKUP_DIR/previous-image.txt"
+
+tar -czf "$BACKUP_DIR/project.tar.gz" \
+    -C "$PROJECT_DIR" .
+
+(
+    cd "$BACKUP_DIR"
+    sha256sum project.tar.gz > project.sha256
+    sha256sum -c project.sha256
+)
+
+# Step 2: Protect previous image
+echo "[2/6] Preserving previous image"
+
+docker image tag \
+    "$OLD_IMAGE_ID" \
+    "$ROLLBACK_IMAGE"
+
+printf '%s\n' "$ROLLBACK_IMAGE" \
+    > "$BACKUP_DIR/rollback-image.txt"
+
+# Step 3: Build new image
+echo "[3/6] Building new image"
+
+BUILD_STARTED=1
+
+"${COMPOSE[@]}" build app
+
+# Step 4: Update container
+echo "[4/6] Updating container"
+
+SWITCH_STARTED=1
+
+"${COMPOSE[@]}" up -d \
+    --no-build --force-recreate app
+
+# Step 5: Health checks
+echo "[5/6] Checking new deployment"
+
+check_application
+
+# Step 6: Registry update
+echo "[6/6] Updating registry"
+
+"$REGISTRY" set-status \
+    "$PROJECT_NAME" deployed
+
+touch "$BACKUP_DIR/COMPLETE"
+
+trap - EXIT
+
+echo
+echo "================================"
+echo "Redeployment successful"
+echo "Project: $PROJECT_NAME"
+echo "Port: $APP_PORT"
+echo "URL: https://$DOMAIN"
+echo "Backup: $BACKUP_DIR"
+echo "Rollback image: $ROLLBACK_IMAGE"
+echo "================================"

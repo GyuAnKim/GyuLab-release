@@ -1,0 +1,33 @@
+# Local deployment artifacts and installed state. A release still needs an explicit
+# file allowlist and a secret review; ignore rules are not a publication gate.
+*.tar.gz
+.storage-review/
+memory-bank/
+.core-review/
+
+# Credentials and host-specific state
+**/.env
+**/.env.*
+!**/.env.example
+*.key
+*.pem
+*.p12
+*.pfx
+*.db
+*.sqlite
+*.sqlite3
+id_rsa
+id_ed25519
+id_ecdsa
+
+# Build and test output
+**/node_modules/
+**/dist/
+**/__pycache__/
+**/.pytest_cache/
+**/.vitest/
+**/.venv/
+**/*.tsbuildinfo
+*.pyc
+*.log
+

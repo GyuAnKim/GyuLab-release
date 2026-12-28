@@ -1,0 +1,313 @@
+#!/bin/bash
+set -euo pipefail
+umask 027
+
+# ==============================
+# GyuLab Provisioning Engine v3
+# ==============================
+
+PROJECT_NAME="${1:-}"
+APP_PORT="${2:-}"
+
+TEMPLATE="/srv/templates/fastapi"
+PROJECT_DIR="/srv/projects/$PROJECT_NAME"
+DOMAIN="$PROJECT_NAME.$(python3 /srv/scripts/gyulab_settings.py internal-domain)"
+
+NGINX_CONFIG="/etc/nginx/sites-available/gyulab-$PROJECT_NAME"
+NGINX_LINK="/etc/nginx/sites-enabled/gyulab-$PROJECT_NAME"
+
+CA_CERT="/etc/gyulab/pki/ca/rootCA.crt"
+COMPOSE_PROJECT="gyulab-$PROJECT_NAME"
+REGISTRY="/usr/local/bin/gyulab-registry"
+
+PROJECT_CREATED=0
+NGINX_CREATED=0
+LINK_CREATED=0
+REGISTRY_RESERVED=0
+
+# Require root
+if [[ "$EUID" -ne 0 ]]; then
+    echo "Run this command with sudo"
+    exit 1
+fi
+
+# Validate arguments
+if (( $# < 1 || $# > 2 )); then
+    echo "Usage: gyulab-create <project> [port]"
+    exit 1
+fi
+
+# Prevent simultaneous provisioning
+exec 9>/run/lock/gyulab-provision.lock
+
+flock -n 9 || {
+    echo "Another provisioning task is running"
+    exit 1
+}
+
+# Validate project name
+if [[ ! "$PROJECT_NAME" =~ ^[a-z][a-z0-9-]{1,39}$ ]]; then
+    echo "Invalid project name"
+    exit 1
+fi
+
+# Reserved names
+case "$PROJECT_NAME" in
+    admin|api|main|portfolio|postgres|mysql|mongodb|\
+    ns|server|db|monitor|storage|staging|test|ai|default)
+        echo "Reserved project name"
+        exit 1
+        ;;
+esac
+
+# Validate optional port
+if [[ -n "$APP_PORT" ]]; then
+
+    if [[ ! "$APP_PORT" =~ ^[0-9]{4}$ ]]; then
+        echo "Invalid port"
+        exit 1
+    fi
+
+    if (( 10#$APP_PORT < 8100 || 10#$APP_PORT > 8999 )); then
+        echo "Port must be between 8100 and 8999"
+        exit 1
+    fi
+
+fi
+
+# Check existing files
+for path in "$PROJECT_DIR" "$NGINX_CONFIG" "$NGINX_LINK"; do
+    if [[ -e "$path" || -L "$path" ]]; then
+        echo "Already exists: $path"
+        exit 1
+    fi
+done
+
+# Check required files
+test -d "$TEMPLATE"
+test -f "$CA_CERT"
+test -x "$REGISTRY"
+
+nginx -t
+
+# Check existing Nginx domain
+if nginx -T 2>&1 | grep -F "$DOMAIN" >/dev/null; then
+    echo "Domain already configured"
+    exit 1
+fi
+
+# ==============================
+# Rollback
+# ==============================
+
+rollback() {
+    local status=$?
+
+    if [[ "$status" -eq 0 ]]; then
+        return
+    fi
+
+    trap - EXIT
+    set +e
+
+    echo "[ERROR] Deployment failed"
+    echo "[ROLLBACK] Cleaning up resources"
+
+    if [[ "$LINK_CREATED" -eq 1 ]]; then
+        rm -f "$NGINX_LINK"
+    fi
+
+    if [[ "$NGINX_CREATED" -eq 1 ]]; then
+        rm -f "$NGINX_CONFIG"
+        nginx -t && systemctl reload nginx
+    fi
+
+    if [[ "$PROJECT_CREATED" -eq 1 ]]; then
+
+        if [[ -f "$PROJECT_DIR/compose.yaml" && -f "$PROJECT_DIR/.env" ]]; then
+            docker compose \
+                --project-directory "$PROJECT_DIR" \
+                -f "$PROJECT_DIR/compose.yaml" \
+                -p "$COMPOSE_PROJECT" down
+        fi
+
+        echo "Project files retained for debugging:"
+        echo "$PROJECT_DIR"
+    fi
+
+    if [[ "$REGISTRY_RESERVED" -eq 1 ]]; then
+        echo "[ROLLBACK] Updating registry"
+
+        "$REGISTRY" set-status \
+            "$PROJECT_NAME" failed
+    fi
+
+    exit "$status"
+}
+
+trap rollback EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+# ==============================
+# Registry and port allocation
+# ==============================
+
+echo "[REGISTRY] Reserving project"
+
+if [[ -z "$APP_PORT" ]]; then
+    APP_PORT=$("$REGISTRY" reserve "$PROJECT_NAME")
+else
+    APP_PORT=$("$REGISTRY" reserve "$PROJECT_NAME" "$APP_PORT")
+fi
+
+REGISTRY_RESERVED=1
+
+echo "[REGISTRY] Assigned port: $APP_PORT"
+
+# Check port again
+if [[ -n "$(ss -H -ltn "sport = :$APP_PORT")" ]]; then
+    echo "Port already in use"
+    exit 1
+fi
+
+# ==============================
+# Step 1: Create project
+# ==============================
+
+echo "[1/7] Creating project directory"
+
+mkdir "$PROJECT_DIR"
+PROJECT_CREATED=1
+
+# Step 2: Copy template
+echo "[2/7] Copying FastAPI template"
+
+cp -R "$TEMPLATE/." "$PROJECT_DIR/"
+
+# Step 3: Environment variables
+echo "[3/7] Creating environment variables"
+
+cat > "$PROJECT_DIR/.env" <<EOF
+PROJECT_NAME=$PROJECT_NAME
+APP_PORT=$APP_PORT
+EOF
+
+chmod 600 "$PROJECT_DIR/.env"
+
+# Step 4: Docker deployment
+echo "[4/7] Building and starting container"
+
+cd "$PROJECT_DIR"
+
+docker compose \
+    -p "$COMPOSE_PROJECT" \
+    up -d --build
+
+# Step 5: Application health check
+echo "[5/7] Checking application health"
+
+HEALTHY=0
+
+for attempt in {1..30}; do
+
+    if curl -fsS --max-time 3 \
+        "http://127.0.0.1:$APP_PORT/health" \
+        >/dev/null 2>&1; then
+
+        HEALTHY=1
+        break
+    fi
+
+    sleep 2
+done
+
+if [[ "$HEALTHY" -ne 1 ]]; then
+    echo "Application health check failed"
+    exit 1
+fi
+
+# Step 6: Nginx and HTTPS
+echo "[6/7] Configuring Nginx and HTTPS"
+
+NGINX_CREATED=1
+
+cat > "$NGINX_CONFIG" <<EOF
+server {
+    listen 80;
+
+    server_name $DOMAIN;
+
+    return 308 https://\$host\$request_uri;
+}
+
+server {
+    listen 443 ssl;
+
+    server_name $DOMAIN;
+
+    include snippets/gyulab-ssl.conf;
+
+    location / {
+        proxy_pass http://127.0.0.1:$APP_PORT;
+
+        proxy_http_version 1.1;
+
+        proxy_set_header Host \$host;
+        proxy_set_header X-Real-IP \$remote_addr;
+        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto \$scheme;
+    }
+}
+EOF
+
+ln -s "$NGINX_CONFIG" "$NGINX_LINK"
+LINK_CREATED=1
+
+nginx -t
+systemctl reload nginx
+
+# Step 7: HTTPS health check
+echo "[7/7] Checking HTTPS endpoint"
+
+HTTPS_HEALTHY=0
+
+for attempt in {1..15}; do
+
+    echo "HTTPS check attempt: $attempt"
+
+    if curl -fsS --max-time 5 \
+        --cacert "$CA_CERT" \
+        --resolve "$DOMAIN:443:127.0.0.1" \
+        "https://$DOMAIN/health"; then
+
+        HTTPS_HEALTHY=1
+        break
+    fi
+
+    sleep 2
+done
+
+if [[ "$HTTPS_HEALTHY" -ne 1 ]]; then
+    echo "HTTPS health check failed"
+    exit 1
+fi
+
+# ==============================
+# Finalize registry
+# ==============================
+
+"$REGISTRY" set-status "$PROJECT_NAME" deployed
+
+echo
+echo "[REGISTRY] Deployment registered"
+
+echo
+echo "================================"
+echo "Deployment successful"
+echo "Engine: GyuLab v3"
+echo "Project: $PROJECT_NAME"
+echo "Directory: $PROJECT_DIR"
+echo "Port: $APP_PORT"
+echo "URL: https://$DOMAIN"
+echo "================================"

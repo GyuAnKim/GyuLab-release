@@ -1,0 +1,6 @@
+ssl_certificate /etc/gyulab/pki/gyulab.crt;
+ssl_certificate_key /etc/gyulab/pki/gyulab.key;
+ssl_protocols TLSv1.2 TLSv1.3;
+ssl_prefer_server_ciphers off;
+ssl_session_timeout 10m;
+ssl_session_cache shared:GYULAB_SSL:10m;

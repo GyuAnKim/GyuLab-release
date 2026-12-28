@@ -1,0 +1,226 @@
+name: GyuLab CI
+
+on:
+  push:
+    branches: [main]
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  installer-and-backend:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Check install.sh syntax
+        run: bash -n install.sh
+
+      - name: Run installer unit tests
+        run: python3 -m unittest discover -s installer/tests -v
+
+      - name: Install management-api dependencies
+        run: python3 -m pip install --disable-pip-version-check -r management-api/requirements.txt
+
+      - name: Run management-api unit tests
+        working-directory: management-api
+        run: python3 -m unittest discover -s tests -v
+
+      - name: Verify release source inventory
+        run: python3 -m scripts.release_source_inventory --strict
+
+  frontend-build:
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Lint frontend
+        run: npm run lint
+
+      - name: Build frontend
+        run: npm run build
+
+  ubuntu-systemd-e2e:
+    runs-on: ubuntu-24.04
+    needs: [installer-and-backend, frontend-build]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Build frontend dist
+        working-directory: frontend
+        run: npm ci && npm run build
+
+      - name: Build and verify the installation archive
+        env:
+          RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
+        run: |
+          set -euo pipefail
+          version=$(python3 -c 'from installer.version import RELEASE_VERSION; print(RELEASE_VERSION)')
+          if [[ -n "$RELEASE_TAG" && "$RELEASE_TAG" != "v$version" ]]; then
+            echo "Release tag does not match the installer version."
+            exit 1
+          fi
+          package="gyulab-v$version"
+          mkdir -p "$RUNNER_TEMP/package-source" "$RUNNER_TEMP/release-assets" "$RUNNER_TEMP/release-test"
+          python3 -m scripts.stage_release_candidate "$RUNNER_TEMP/package-source/$package"
+          rm "$RUNNER_TEMP/package-source/$package/CANDIDATE_MANIFEST.json"
+          cp -a frontend/dist "$RUNNER_TEMP/package-source/$package/frontend/dist"
+          tar -czf "$RUNNER_TEMP/release-assets/$package.tar.gz" -C "$RUNNER_TEMP/package-source" "$package"
+          cd "$RUNNER_TEMP/release-assets"
+          sha256sum "$package.tar.gz" > SHA256SUMS
+          sha256sum -c SHA256SUMS
+          tar -xzf "$package.tar.gz" -C "$RUNNER_TEMP/release-test"
+          test -f "$RUNNER_TEMP/release-test/$package/frontend/dist/index.html"
+          echo "INSTALL_SOURCE=$RUNNER_TEMP/release-test/$package" >> "$GITHUB_ENV"
+
+      - name: Prepare clean Ubuntu 24.04 runner packages and disk headroom
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android || true
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq python3-venv openssl nginx bind9-utils curl
+          sudo systemctl stop nginx || true
+          sudo rm -f /etc/nginx/sites-enabled/default
+
+      - name: Run full install, live HTTPS/API verification, update, rollback, and uninstall
+        run: |
+          set -euo pipefail
+          cd "$INSTALL_SOURCE"
+          cat >/tmp/ci-site.json <<'EOF'
+          {
+            "adminHost": "admin.ci.internal",
+            "internalDomain": "ci.internal",
+            "consoleDomain": "ci.internal",
+            "serverId": "ci-ubuntu",
+            "serverName": "CI Ubuntu",
+            "developerHost": "",
+            "showcaseHost": "",
+            "homeLabel": "",
+            "homeUrl": "",
+            "privateAddress": "192.168.55.10"
+          }
+          EOF
+
+          bash install.sh --check /tmp/ci-site.json
+          bash install.sh --prepare /tmp/ci-site.json /tmp/ci-stage
+          sudo bash install.sh --apply /tmp/ci-site.json /tmp/ci-stage --skip-bootstrap-admin
+
+          # Idempotent re-run
+          sudo bash install.sh --apply /tmp/ci-site.json /tmp/ci-stage --skip-bootstrap-admin
+
+          # Live systemd services check (allow brief startup settling, dump journalctl on failure)
+          for svc in gyulab-management-worker.service gyulab-management-api.service nginx; do
+            echo "Checking $svc"
+            ok=0
+            for i in $(seq 1 15); do
+              if [ "$(systemctl is-active "$svc" || true)" = "active" ]; then
+                ok=1
+                break
+              fi
+              sleep 1
+            done
+            if [ "$ok" -ne 1 ]; then
+              systemctl status "$svc" --no-pager || true
+              journalctl -u "$svc" --no-pager -n 40 || true
+              exit 1
+            fi
+          done
+
+          # Live private HTTPS check through Nginx -> static config + FastAPI API
+          for i in $(seq 1 15); do
+            if curl -sf --cacert /etc/gyulab/pki/rootCA.crt \
+              --resolve admin.ci.internal:443:127.0.0.1 \
+              https://admin.ci.internal/gyulab-config.js | grep -q "ci.internal"; then
+              break
+            fi
+            sleep 1
+          done
+          curl -sf --cacert /etc/gyulab/pki/rootCA.crt \
+            --resolve admin.ci.internal:443:127.0.0.1 \
+            https://admin.ci.internal/gyulab-config.js | grep -q "ci.internal"
+
+          # Verify Management API responds through Nginx reverse proxy (wait for uvicorn bind)
+          HTTP_CODE="000"
+          for i in $(seq 1 20); do
+            HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" --cacert /etc/gyulab/pki/rootCA.crt \
+              --resolve admin.ci.internal:443:127.0.0.1 \
+              https://admin.ci.internal/api/v1/auth/me || true)
+            if [ "$HTTP_CODE" = "401" ] || [ "$HTTP_CODE" = "200" ]; then
+              break
+            fi
+            sleep 1
+          done
+          echo "API /api/v1/auth/me HTTP status: $HTTP_CODE"
+          if [ "$HTTP_CODE" != "401" ] && [ "$HTTP_CODE" != "200" ]; then
+            systemctl status gyulab-management-api.service --no-pager || true
+            journalctl -u gyulab-management-api.service --no-pager -n 40 || true
+            exit 1
+          fi
+
+          # Operational commands
+          sudo bash install.sh --version
+          sudo bash install.sh --status
+          sudo bash install.sh --doctor
+          sudo bash install.sh --backup
+          sudo bash install.sh --update
+          sudo bash install.sh --rollback
+          sudo bash install.sh --doctor
+
+          # Data-preserving uninstall
+          sudo touch /var/lib/gyulab-management/ci-preserve.marker
+          sudo bash install.sh --uninstall
+          sudo test -f /var/lib/gyulab-management/ci-preserve.marker
+          test ! -d /opt/gyulab-management
+
+      - name: Upload verified release assets
+        if: github.ref_type == 'tag'
+        uses: actions/upload-artifact@v4
+        with:
+          name: gyulab-installation-package
+          path: ${{ runner.temp }}/release-assets/
+          if-no-files-found: error
+
+  publish-release:
+    if: github.ref_type == 'tag'
+    needs: ubuntu-systemd-e2e
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: gyulab-installation-package
+      - name: Publish verified release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          sha256sum -c SHA256SUMS
+          gh release create "$RELEASE_TAG" "gyulab-$RELEASE_TAG.tar.gz" SHA256SUMS \
+            --verify-tag --title "GyuLab $RELEASE_TAG" --generate-notes
+

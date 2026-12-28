@@ -1,0 +1,26 @@
+[Unit]
+Description=GyuLab private FastAPI Management API
+After=network.target gyulab-management-worker.service
+Requires=gyulab-management-worker.service
+
+[Service]
+User=gyulab-management
+Group=gyulab-management
+WorkingDirectory=/opt/gyulab-management
+StateDirectory=gyulab-management
+StateDirectoryMode=0700
+Environment=GYULAB_API_STATE=/var/lib/gyulab-management
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=/opt/gyulab-management/venv/bin/python -m uvicorn app.main:app --host 127.0.0.1 --port 8001 --workers 1 --proxy-headers --forwarded-allow-ips=127.0.0.1 --no-access-log
+Restart=on-failure
+RestartSec=3
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+
+[Install]
+WantedBy=multi-user.target

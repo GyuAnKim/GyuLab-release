@@ -1,0 +1,261 @@
+#!/bin/bash
+set -euo pipefail
+umask 077
+
+# ==============================
+# GyuLab Failed Project Cleanup
+# ==============================
+
+REGISTRY="/usr/local/bin/gyulab-registry"
+DB_PATH="/var/lib/gyulab/registry.db"
+BACKUP_ROOT="/var/lib/gyulab/failed"
+PROJECT_ROOT="/srv/projects"
+
+if [[ "$EUID" -ne 0 ]]; then
+    echo "Run with sudo"
+    exit 1
+fi
+
+if [[ "$#" -ne 1 ]]; then
+    echo "Usage: gyulab-cleanup <list|project>"
+    exit 1
+fi
+
+PROJECT_NAME="$1"
+
+# Shared provisioning lock
+exec 9>/run/lock/gyulab-provision.lock
+
+flock -n 9 || {
+    echo "Another provisioning task is running"
+    exit 1
+}
+
+# List failed projects
+if [[ "$PROJECT_NAME" == "list" ]]; then
+    sqlite3 -header -column "$DB_PATH" \
+        "SELECT name, port, deployment_status, updated_at
+         FROM projects
+         WHERE deployment_status = 'failed'
+         ORDER BY updated_at DESC;"
+    exit 0
+fi
+
+# Validate name
+if [[ ! "$PROJECT_NAME" =~ ^[a-z][a-z0-9-]{1,39}$ ]]; then
+    echo "Invalid project name"
+    exit 1
+fi
+
+case "$PROJECT_NAME" in
+    admin|api|main|portfolio|postgres|mysql|mongodb|\
+    ns|server|db|monitor|storage|staging|test|ai|default)
+        echo "Protected project"
+        exit 1
+        ;;
+esac
+
+PROJECT_DIR="$PROJECT_ROOT/$PROJECT_NAME"
+COMPOSE_PROJECT="gyulab-$PROJECT_NAME"
+
+NGINX_CONFIG="/etc/nginx/sites-available/gyulab-$PROJECT_NAME"
+NGINX_LINK="/etc/nginx/sites-enabled/gyulab-$PROJECT_NAME"
+
+# Registry validation
+PROJECT_INFO=$("$REGISTRY" info "$PROJECT_NAME")
+
+# Protect projects with registered databases
+DB_COUNT=$(sqlite3 -bail /var/lib/gyulab/registry.db     "SELECT COUNT(*) FROM databases
+     JOIN projects ON projects.id = databases.project_id
+     WHERE projects.name = '$PROJECT_NAME';")
+
+if [[ "$DB_COUNT" != "0" ]]; then
+    echo "Operation refused: project has registered databases"
+    exit 1
+fi
+
+python3 /srv/scripts/database_network.py removable "$PROJECT_NAME"
+
+
+
+STATUS=$(sqlite3 "$DB_PATH" \
+    "SELECT deployment_status FROM projects
+     WHERE name='$PROJECT_NAME';")
+
+REGISTERED_PATH=$(sqlite3 "$DB_PATH" \
+    "SELECT path FROM projects
+     WHERE name='$PROJECT_NAME';")
+
+if [[ "$STATUS" != "failed" ]]; then
+    echo "Cleanup refused: project is not failed"
+    exit 1
+fi
+
+if [[ "$REGISTERED_PATH" != "$PROJECT_DIR" ]]; then
+    echo "Registry path mismatch"
+    exit 1
+fi
+
+# Protect running containers
+RUNNING=$(docker ps -q \
+    --filter "label=com.docker.compose.project=$COMPOSE_PROJECT")
+
+if [[ -n "$RUNNING" ]]; then
+    echo "Cleanup refused: running containers exist"
+    echo "Inspect the project manually first"
+    exit 1
+fi
+
+# Validate project path
+if [[ -L "$PROJECT_DIR" ]]; then
+    echo "Unsafe project directory"
+    exit 1
+fi
+
+if [[ -e "$PROJECT_DIR" ]]; then
+    test -d "$PROJECT_DIR"
+
+    UNSAFE=$(find "$PROJECT_DIR" \
+        \( -type l -o ! -user root -o -perm /022 \
+        -o \( ! -type f -a ! -type d \) \) \
+        -print -quit)
+
+    if [[ -n "$UNSAFE" ]]; then
+        echo "Unsafe project content: $UNSAFE"
+        exit 1
+    fi
+fi
+
+# Validate Nginx files
+if [[ -L "$NGINX_CONFIG" ]]; then
+    echo "Unsafe Nginx configuration"
+    exit 1
+fi
+
+if [[ -e "$NGINX_CONFIG" ]]; then
+    test -f "$NGINX_CONFIG"
+    test "$(stat -c '%u' "$NGINX_CONFIG")" = "0"
+fi
+
+if [[ -e "$NGINX_LINK" || -L "$NGINX_LINK" ]]; then
+    if [[ ! -L "$NGINX_LINK" ]] ||
+       [[ "$(readlink "$NGINX_LINK")" != "$NGINX_CONFIG" ]]; then
+        echo "Unexpected Nginx link"
+        exit 1
+    fi
+fi
+
+nginx -t
+
+echo
+echo "================================"
+echo "Failed Project Cleanup"
+echo "Project: $PROJECT_NAME"
+echo "Status: $STATUS"
+echo "================================"
+echo "Project files will be preserved."
+echo "Docker images, volumes and databases will be preserved."
+echo
+
+read -r -p "Type '$PROJECT_NAME' to confirm: " CONFIRM
+
+if [[ "$CONFIRM" != "$PROJECT_NAME" ]]; then
+    echo "Cleanup cancelled"
+    exit 0
+fi
+
+# Prepare protected backup
+test -d "$BACKUP_ROOT"
+test ! -L "$BACKUP_ROOT"
+test "$(stat -c '%u:%a' "$BACKUP_ROOT")" = "0:700"
+
+BACKUP_DIR=$(mktemp -d \
+    "$BACKUP_ROOT/${PROJECT_NAME}-$(date +%Y%m%d-%H%M%S)-XXXXXX")
+
+echo "[1/6] Preserving metadata"
+
+printf '%s\n' "$PROJECT_INFO" \
+    > "$BACKUP_DIR/registry.json"
+
+if [[ -d "$PROJECT_DIR" ]]; then
+    cp -a "$PROJECT_DIR" "$BACKUP_DIR/project"
+fi
+
+if [[ -f "$NGINX_CONFIG" ]]; then
+    cp -a "$NGINX_CONFIG" "$BACKUP_DIR/nginx.conf"
+fi
+
+echo "[2/6] Removing stopped containers"
+
+CONTAINERS=$(docker ps -aq \
+    --filter "label=com.docker.compose.project=$COMPOSE_PROJECT")
+
+if [[ -n "$CONTAINERS" ]]; then
+    while IFS= read -r container; do
+        docker rm "$container"
+    done <<< "$CONTAINERS"
+fi
+
+echo "[3/6] Removing Docker networks"
+
+NETWORKS=$(docker network ls -q \
+    --filter "label=com.docker.compose.project=$COMPOSE_PROJECT")
+
+if [[ -n "$NETWORKS" ]]; then
+    while IFS= read -r network; do
+        docker network rm "$network"
+    done <<< "$NETWORKS"
+fi
+
+echo "[4/6] Removing Nginx configuration"
+
+rm -f -- "$NGINX_LINK"
+rm -f -- "$NGINX_CONFIG"
+
+nginx -t
+systemctl reload nginx
+
+echo "[5/6] Archiving project directory"
+
+if [[ -d "$PROJECT_DIR" ]]; then
+    mv -- "$PROJECT_DIR" "$BACKUP_DIR/original"
+fi
+
+echo "[6/6] Releasing registry reservation"
+
+# Verify resources are gone
+test -z "$(docker ps -aq \
+    --filter "label=com.docker.compose.project=$COMPOSE_PROJECT")"
+
+test -z "$(docker network ls -q \
+    --filter "label=com.docker.compose.project=$COMPOSE_PROJECT")"
+
+test ! -e "$PROJECT_DIR"
+test ! -L "$PROJECT_DIR"
+
+test ! -e "$NGINX_CONFIG"
+test ! -L "$NGINX_CONFIG"
+
+test ! -e "$NGINX_LINK"
+test ! -L "$NGINX_LINK"
+
+CHANGES=$(sqlite3 "$DB_PATH" \
+    "DELETE FROM projects
+     WHERE name='$PROJECT_NAME'
+     AND deployment_status='failed';
+     SELECT changes();")
+
+if [[ "$CHANGES" != "1" ]]; then
+    echo "Registry cleanup failed"
+    exit 1
+fi
+
+touch "$BACKUP_DIR/COMPLETE"
+
+echo
+echo "================================"
+echo "Cleanup successful"
+echo "Project: $PROJECT_NAME"
+echo "Backup: $BACKUP_DIR"
+echo "Registry reservation released"
+echo "================================"
