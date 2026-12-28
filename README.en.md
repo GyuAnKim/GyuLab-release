@@ -6,13 +6,13 @@ GyuLab is a self-hosted platform for managing projects, databases, and deploymen
 
 ## Documentation
 
-- [Public release roadmap](docs/RELEASE_ROADMAP.md) (Korean)
-- [Installation and operations guide](docs/INSTALL_GUIDE.md) (Korean)
-- [Fresh installation design](docs/INSTALLATION_DESIGN.md) (Korean)
-- [Preflight guide](docs/PREFLIGHT.md) (Korean)
-- [Site configuration guide](docs/SETUP_CONFIG.md) (Korean)
-- [Storage capacity guide](docs/STORAGE_CAPACITY.md) (Korean)
-- [Ubuntu 24.04 VM verification checklist](docs/VM_VERIFICATION_CHECKLIST.md) (Korean)
+- [Public release roadmap](docs/RELEASE_ROADMAP.en.md)
+- [Installation and operations guide](docs/INSTALL_GUIDE.en.md)
+- [Fresh installation design](docs/INSTALLATION_DESIGN.en.md)
+- [Preflight guide](docs/PREFLIGHT.en.md)
+- [Site configuration guide](docs/SETUP_CONFIG.en.md)
+- [Storage capacity guide](docs/STORAGE_CAPACITY.en.md)
+- [Ubuntu 24.04 VM verification checklist](docs/VM_VERIFICATION_CHECKLIST.en.md)
 - [Security policy](SECURITY.md) · [Changelog](CHANGELOG.md) · [MIT license](LICENSE)
 
 ## Quick preflight
